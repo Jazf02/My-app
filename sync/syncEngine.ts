@@ -150,6 +150,8 @@ async function syncDiasTrabajadosMobile(): Promise<void> {
     'SELECT * FROM dias_trabajados WHERE synced = 0;'
   );
 
+  const subidosRecientes = new Set<string>();
+
   for (const d of pendientes) {
     const { error } = await supabase.from('dias_trabajados').upsert({
       id: d.id,
@@ -163,6 +165,7 @@ async function syncDiasTrabajadosMobile(): Promise<void> {
 
     if (!error) {
       await db.runAsync('UPDATE dias_trabajados SET synced = 1 WHERE id = ?;', [d.id]);
+      subidosRecientes.add(`${d.semana_id}_${d.trabajador_id}_${d.fecha}`);
     }
   }
 
@@ -171,7 +174,20 @@ async function syncDiasTrabajadosMobile(): Promise<void> {
     .select('*');
 
   if (!fetchErr && remotos) {
+    // Proteger registros con cambios pendientes locales (synced = 0)
+    const localesPendientes = await db.getAllAsync<any>(
+      'SELECT semana_id, trabajador_id, fecha FROM dias_trabajados WHERE synced = 0;'
+    );
+    const protegidos = new Set<string>(subidosRecientes);
+    for (const p of localesPendientes) {
+      protegidos.add(`${p.semana_id}_${p.trabajador_id}_${p.fecha}`);
+    }
+
     for (const r of remotos) {
+      const clave = `${r.semana_id}_${r.trabajador_id}_${r.fecha}`;
+      // Si fue modificado recientemente o está pendiente, no sobreescribir con datos desactualizados
+      if (protegidos.has(clave)) continue;
+
       await db.runAsync(
         `INSERT INTO dias_trabajados (id, semana_id, trabajador_id, fecha, presente, tarifa_diaria, synced)
          VALUES (?, ?, ?, ?, ?, ?, 1)
@@ -376,37 +392,41 @@ async function syncSemanasWeb(bloqueados: Set<string>): Promise<void> {
 
 async function syncDiasTrabajadosWeb(bloqueados: Set<string>): Promise<void> {
   const items = getWebCollection('dias_trabajados');
+  const subidosRecientes = new Set<string>();
 
   for (const d of items) {
-    let { error } = await supabase.from('dias_trabajados').upsert(
-      {
-        id: d.id,
-        semana_id: d.semana_id,
-        trabajador_id: d.trabajador_id,
-        fecha: d.fecha,
-        presente: d.presente,
-        tarifa_diaria: d.tarifa_diaria,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'semana_id,trabajador_id,fecha' }
-    );
+    if (d.synced === 0) {
+      let { error } = await supabase.from('dias_trabajados').upsert(
+        {
+          id: d.id,
+          semana_id: d.semana_id,
+          trabajador_id: d.trabajador_id,
+          fecha: d.fecha,
+          presente: d.presente,
+          tarifa_diaria: d.tarifa_diaria,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'semana_id,trabajador_id,fecha' }
+      );
 
-    if (error) {
-      // Fallback si la tabla remota usa PK id sin unique compuesto
-      const res2 = await supabase.from('dias_trabajados').upsert({
-        id: d.id,
-        semana_id: d.semana_id,
-        trabajador_id: d.trabajador_id,
-        fecha: d.fecha,
-        presente: d.presente,
-        tarifa_diaria: d.tarifa_diaria,
-        updated_at: new Date().toISOString(),
-      });
-      error = res2.error;
-    }
+      if (error) {
+        // Fallback si la tabla remota usa PK id sin unique compuesto
+        const res2 = await supabase.from('dias_trabajados').upsert({
+          id: d.id,
+          semana_id: d.semana_id,
+          trabajador_id: d.trabajador_id,
+          fecha: d.fecha,
+          presente: d.presente,
+          tarifa_diaria: d.tarifa_diaria,
+          updated_at: new Date().toISOString(),
+        });
+        error = res2.error;
+      }
 
-    if (!error) {
-      d.synced = 1;
+      if (!error) {
+        d.synced = 1;
+        subidosRecientes.add(`${d.semana_id}_${d.trabajador_id}_${d.fecha}`);
+      }
     }
   }
 
@@ -419,6 +439,8 @@ async function syncDiasTrabajadosWeb(bloqueados: Set<string>): Promise<void> {
     for (const r of remotos) {
       if (bloqueados.has(`dias_trabajados:${r.id}`)) continue;
       const clave = `${r.semana_id}_${r.trabajador_id}_${r.fecha}`;
+      // Proteger tanto los registros subidos en este ciclo como los que tienen synced === 0 local
+      if (subidosRecientes.has(clave)) continue;
       const local = mapa.get(clave);
       if (local && local.synced === 0) continue;
       mapa.set(clave, {
