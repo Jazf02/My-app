@@ -301,20 +301,24 @@ export default function ResumenScreen(): React.JSX.Element {
         </View>
       ) : (
         <ScrollView contentContainerStyle={styles.contenido}>
-          {/* Tarjetas Grandes: HOY, SEMANA, MES */}
+          {/* Tarjetas Grandes: HOY / DÍA, SEMANA, MES, AÑO */}
           <View style={styles.contenedorTarjetas}>
-            {/* Tarjeta HOY */}
+            {/* Tarjeta DÍA */}
             {(tipoPeriodo === 'semana' || tipoPeriodo === 'dia') && (
               <View style={[styles.tarjetaGrande, tipoPeriodo === 'dia' && styles.tarjetaExpandida]}>
                 <View style={styles.tarjetaHeader}>
-                  <Text style={styles.tarjetaTitulo}>HOY</Text>
-                  <Text style={styles.tarjetaSub}>{metricasHoy?.trabajadoresPresentes || 0} pres.</Text>
+                  <Text style={styles.tarjetaTitulo}>
+                    {tipoPeriodo === 'dia' ? 'DÍA' : 'HOY'}
+                  </Text>
+                  <Text style={styles.tarjetaSub}>
+                    {(tipoPeriodo === 'dia' ? metricasPeriodo : metricasHoy)?.trabajadoresPresentes || 0} pres.
+                  </Text>
                 </View>
                 <Text style={styles.tarjetaNomina}>
-                  {formatearMoneda(metricasHoy?.nominaTotal || 0)}
+                  {formatearMoneda((tipoPeriodo === 'dia' ? metricasPeriodo : metricasHoy)?.nominaNeta ?? (tipoPeriodo === 'dia' ? metricasPeriodo : metricasHoy)?.nominaTotal ?? 0)}
                 </Text>
                 <Text style={styles.tarjetaCajas}>
-                  {metricasHoy?.cajasCortadas || 0} cajas cortadas
+                  {(tipoPeriodo === 'dia' ? metricasPeriodo : metricasHoy)?.cajasCortadas || 0} cajas • Adel: {formatearMoneda((tipoPeriodo === 'dia' ? metricasPeriodo : metricasHoy)?.totalAdelantos || 0)}
                 </Text>
               </View>
             )}
@@ -324,13 +328,15 @@ export default function ResumenScreen(): React.JSX.Element {
               <View style={[styles.tarjetaGrande, styles.tarjetaSemana, tipoPeriodo === 'semana' && styles.tarjetaExpandida]}>
                 <View style={styles.tarjetaHeader}>
                   <Text style={[styles.tarjetaTitulo, styles.tarjetaTituloSemana]}>SEMANA</Text>
-                  <Text style={styles.tarjetaSub}>{metricasSemana?.trabajadoresPresentes || 0} pres.</Text>
+                  <Text style={styles.tarjetaSub}>
+                    {(tipoPeriodo === 'semana' ? metricasPeriodo : metricasSemana)?.trabajadoresPresentes || 0} pres.
+                  </Text>
                 </View>
                 <Text style={[styles.tarjetaNomina, styles.tarjetaNominaSemana]}>
-                  {formatearMoneda(metricasSemana?.nominaTotal || 0)}
+                  {formatearMoneda((tipoPeriodo === 'semana' ? metricasPeriodo : metricasSemana)?.nominaNeta ?? (tipoPeriodo === 'semana' ? metricasPeriodo : metricasSemana)?.nominaTotal ?? 0)}
                 </Text>
                 <Text style={styles.tarjetaCajas}>
-                  {metricasSemana?.cajasCortadas || 0} cajas cortadas
+                  {(tipoPeriodo === 'semana' ? metricasPeriodo : metricasSemana)?.cajasCortadas || 0} cajas • Adel: {formatearMoneda((tipoPeriodo === 'semana' ? metricasPeriodo : metricasSemana)?.totalAdelantos || 0)}
                 </Text>
               </View>
             )}
@@ -340,13 +346,15 @@ export default function ResumenScreen(): React.JSX.Element {
               <View style={[styles.tarjetaGrande, styles.tarjetaMes, tipoPeriodo === 'mes' && styles.tarjetaExpandida]}>
                 <View style={styles.tarjetaHeader}>
                   <Text style={[styles.tarjetaTitulo, styles.tarjetaTituloMes]}>MES</Text>
-                  <Text style={styles.tarjetaSub}>{metricasMes?.trabajadoresPresentes || 0} pres.</Text>
+                  <Text style={styles.tarjetaSub}>
+                    {(tipoPeriodo === 'mes' ? metricasPeriodo : metricasMes)?.trabajadoresPresentes || 0} pres.
+                  </Text>
                 </View>
                 <Text style={[styles.tarjetaNomina, styles.tarjetaNominaMes]}>
-                  {formatearMoneda(metricasMes?.nominaTotal || 0)}
+                  {formatearMoneda((tipoPeriodo === 'mes' ? metricasPeriodo : metricasMes)?.nominaNeta ?? (tipoPeriodo === 'mes' ? metricasPeriodo : metricasMes)?.nominaTotal ?? 0)}
                 </Text>
                 <Text style={styles.tarjetaCajas}>
-                  {metricasMes?.cajasCortadas || 0} cajas cortadas
+                  {(tipoPeriodo === 'mes' ? metricasPeriodo : metricasMes)?.cajasCortadas || 0} cajas • Adel: {formatearMoneda((tipoPeriodo === 'mes' ? metricasPeriodo : metricasMes)?.totalAdelantos || 0)}
                 </Text>
               </View>
             )}
@@ -359,10 +367,10 @@ export default function ResumenScreen(): React.JSX.Element {
                   <Text style={styles.tarjetaSub}>{metricasPeriodo?.trabajadoresPresentes || 0} pres.</Text>
                 </View>
                 <Text style={styles.tarjetaNomina}>
-                  {formatearMoneda(metricasPeriodo?.nominaTotal || 0)}
+                  {formatearMoneda(metricasPeriodo?.nominaNeta ?? metricasPeriodo?.nominaTotal ?? 0)}
                 </Text>
                 <Text style={styles.tarjetaCajas}>
-                  {metricasPeriodo?.cajasCortadas || 0} cajas cortadas
+                  {metricasPeriodo?.cajasCortadas || 0} cajas • Adel: {formatearMoneda(metricasPeriodo?.totalAdelantos || 0)}
                 </Text>
               </View>
             )}
@@ -411,18 +419,25 @@ export default function ResumenScreen(): React.JSX.Element {
                 <View style={styles.tablaFilaHeader}>
                   <Text style={[styles.tablaColHeader, styles.colNombre]}>Trabajador</Text>
                   <Text style={[styles.tablaColHeader, styles.colDias]}>Días</Text>
-                  <Text style={[styles.tablaColHeader, styles.colTotal]}>Total Ganado</Text>
+                  <Text style={[styles.tablaColHeader, styles.colTotal]}>Neto a Pagar</Text>
                 </View>
                 {metricasPeriodo.porTrabajador.map((item) => (
                   <View key={item.trabajador_id} style={styles.tablaFila}>
-                    <Text style={[styles.tablaCelda, styles.colNombre]} numberOfLines={1}>
-                      {item.nombre}
-                    </Text>
+                    <View style={styles.colNombre}>
+                      <Text style={styles.tablaCelda} numberOfLines={1}>
+                        {item.nombre}
+                      </Text>
+                      {(item.adelantos || 0) > 0 && (
+                        <Text style={{ fontSize: 11, color: '#DC2626' }}>
+                          Bruto {formatearMoneda(item.total_ganado)} • Adel: -{formatearMoneda(item.adelantos || 0)}
+                        </Text>
+                      )}
+                    </View>
                     <Text style={[styles.tablaCelda, styles.colDias]}>
                       {item.dias_trabajados} {item.dias_trabajados === 1 ? 'día' : 'días'}
                     </Text>
                     <Text style={[styles.tablaCelda, styles.colTotal, styles.textoGanado]}>
-                      {formatearMoneda(item.total_ganado)}
+                      {formatearMoneda(item.neto ?? item.total_ganado)}
                     </Text>
                   </View>
                 ))}

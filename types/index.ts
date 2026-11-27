@@ -28,6 +28,10 @@ export interface Semana {
   fecha_fin: string;    // ISO YYYY-MM-DD (Domingo)
   estado: EstadoSemana;
   synced: number;
+  cerrada_en?: string | null;
+  pagada_en?: string | null;
+  reabierta_en?: string | null;
+  reabierta_motivo?: string | null;
   created_at?: string;
   updated_at?: string;
 }

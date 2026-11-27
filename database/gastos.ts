@@ -106,5 +106,9 @@ export async function obtenerTotalGastos(loteId?: string): Promise<number> {
 export async function eliminarGasto(id: string): Promise<void> {
   if (Platform.OS === 'web') return webEliminarGasto(id);
   const db = await getDB();
+  await db.runAsync(
+    `INSERT OR IGNORE INTO eliminados_pendientes (id, tabla, registro_id) VALUES (?, 'gastos', ?);`,
+    [`gastos_${id}`, id]
+  );
   await db.runAsync(`DELETE FROM gastos WHERE id = ?;`, [id]);
 }

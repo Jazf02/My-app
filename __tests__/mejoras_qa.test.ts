@@ -286,4 +286,114 @@ describe('QA — 10 Mejoras de AgroGámez', () => {
     expect(adelantosDelDia.length).toBe(1);
     expect(adelantosDelDia[0].monto).toBe(700);
   });
+
+  test('Reabrir semana invalida snapshot previo y al agregar nuevos días actualiza monto sin duplicar', async () => {
+    const {
+      webCrearTrabajador,
+      webObtenerOCrearSemanaParaFecha,
+      webMarcarAsistencia,
+      webObtenerResumenTrabajadorSemana,
+      webGuardarPeriodoCerrado,
+      webCerrarSemana,
+      webReabrirSemana,
+      webObtenerPeriodosCerrados,
+      webObtenerMetricasPeriodo,
+    } = require('../database/webStorage');
+
+    const t = await webCrearTrabajador({ nombre: 'Carlos QA Reapertura', tarifa_diaria_default: 300 });
+    const sem = await webObtenerOCrearSemanaParaFecha('2026-11-16'); // Lunes 16 nov
+
+    // 1. Marcar Lunes y Martes (2 días = 600)
+    await webMarcarAsistencia({ semanaId: sem.id, trabajadorId: t.id, fecha: '2026-11-16', presente: true });
+    await webMarcarAsistencia({ semanaId: sem.id, trabajadorId: t.id, fecha: '2026-11-17', presente: true });
+
+    let res = await webObtenerResumenTrabajadorSemana(sem.id, t);
+    expect(res.diasPresentes).toBe(2);
+    expect(res.totalGanado).toBe(600);
+
+    // 2. Cerrar semana
+    await webGuardarPeriodoCerrado({
+      tipo: 'semana',
+      fechaInicio: sem.fecha_inicio,
+      fechaFin: sem.fecha_fin,
+      cajasCortadas: 0,
+      cajasEmpacadas: 0,
+      descarte: 0,
+      nominaBruta: res.totalGanado,
+      adelantos: 0,
+      neto: res.totalAPagar,
+    });
+    await webCerrarSemana(sem.id);
+
+    // 3. Reabrir semana: debe invalidar el snapshot viejo
+    await webReabrirSemana(sem.id);
+    let periodos = await webObtenerPeriodosCerrados();
+    expect(periodos.filter((p: any) => p.tipo === 'semana' && p.fecha_inicio === sem.fecha_inicio).length).toBe(0);
+
+    // 4. Agregar Miércoles y Jueves (total 4 días = 1200)
+    await webMarcarAsistencia({ semanaId: sem.id, trabajadorId: t.id, fecha: '2026-11-18', presente: true });
+    await webMarcarAsistencia({ semanaId: sem.id, trabajadorId: t.id, fecha: '2026-11-19', presente: true });
+
+    res = await webObtenerResumenTrabajadorSemana(sem.id, t);
+    expect(res.diasPresentes).toBe(4);
+    expect(res.totalGanado).toBe(1200);
+
+    // 5. Volver a cerrar semana: debe guardar 1200 y no duplicar
+    await webGuardarPeriodoCerrado({
+      tipo: 'semana',
+      fechaInicio: sem.fecha_inicio,
+      fechaFin: sem.fecha_fin,
+      cajasCortadas: 0,
+      cajasEmpacadas: 0,
+      descarte: 0,
+      nominaBruta: res.totalGanado,
+      adelantos: 0,
+      neto: res.totalAPagar,
+    });
+    await webCerrarSemana(sem.id);
+
+    periodos = await webObtenerPeriodosCerrados();
+    const snapshotsSemana = periodos.filter((p: any) => p.tipo === 'semana' && p.fecha_inicio === sem.fecha_inicio);
+    expect(snapshotsSemana.length).toBe(1);
+    expect(snapshotsSemana[0].neto).toBe(1200);
+
+    const metricas = await webObtenerMetricasPeriodo(sem.fecha_inicio, sem.fecha_fin);
+    const filaT = metricas.porTrabajador.find((x: any) => x.trabajador_id === t.id);
+    expect(filaT?.dias_trabajados).toBe(4);
+    expect(filaT?.total_ganado).toBe(1200);
+  });
+
+  test('Eliminar lote y cosecha registra tombstones y no reaparecen', async () => {
+    const {
+      webCrearLote,
+      webObtenerLotes,
+      webEliminarLote,
+      webRegistrarCosecha,
+      webObtenerCosechasPorLote,
+      webEliminarCosecha,
+      webObtenerEliminadosPendientes,
+    } = require('../database/webStorage');
+
+    const lote = await webCrearLote({ nombre: 'Lote QA Borrar', cultivo: 'Tomate' });
+    const c1 = await webRegistrarCosecha({ lote_id: lote.id, cajas_cortadas: 50, fecha: '2026-11-20' });
+    const c2 = await webRegistrarCosecha({ lote_id: lote.id, cajas_cortadas: 30, fecha: '2026-11-21' });
+
+    await webEliminarCosecha(c1.id);
+    let cosechasLote = await webObtenerCosechasPorLote(lote.id);
+    expect(cosechasLote.length).toBe(1);
+    expect(cosechasLote[0].id).toBe(c2.id);
+
+    let tombstones = webObtenerEliminadosPendientes();
+    expect(tombstones.some((e: any) => e.tabla === 'cosechas' && e.registro_id === c1.id)).toBe(true);
+
+    await webEliminarLote(lote.id);
+    const lotes = await webObtenerLotes(false);
+    expect(lotes.some((l: any) => l.id === lote.id)).toBe(false);
+    cosechasLote = await webObtenerCosechasPorLote(lote.id);
+    expect(cosechasLote.length).toBe(0);
+
+    tombstones = webObtenerEliminadosPendientes();
+    expect(tombstones.some((e: any) => e.tabla === 'lotes' && e.registro_id === lote.id)).toBe(true);
+    expect(tombstones.some((e: any) => e.tabla === 'cosechas' && e.registro_id === c2.id)).toBe(true);
+  });
 });

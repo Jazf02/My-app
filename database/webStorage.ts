@@ -76,6 +76,30 @@ function saveList<T>(key: string, list: T[]): void {
   } catch {}
 }
 
+export interface EliminadoPendiente {
+  id: string;
+  tabla: string;
+  registro_id: string;
+}
+
+export function webRegistrarEliminadoPendiente(tabla: string, registroId: string): void {
+  const lista = getList<EliminadoPendiente>('eliminados_pendientes');
+  if (!lista.some((e) => e.tabla === tabla && e.registro_id === registroId)) {
+    lista.push({ id: `${tabla}_${registroId}`, tabla, registro_id: registroId });
+    saveList('eliminados_pendientes', lista);
+  }
+}
+
+export function webObtenerEliminadosPendientes(): EliminadoPendiente[] {
+  return getList<EliminadoPendiente>('eliminados_pendientes');
+}
+
+export function webLimpiarEliminadoPendiente(tabla: string, registroId: string): void {
+  const lista = getList<EliminadoPendiente>('eliminados_pendientes');
+  const filtrada = lista.filter((e) => !(e.tabla === tabla && e.registro_id === registroId));
+  saveList('eliminados_pendientes', filtrada);
+}
+
 // ─── TRABAJADORES (WEB) ──────────────────────────────────────
 export async function webCrearTrabajador(input: CrearTrabajadorDTO): Promise<Trabajador> {
   const list = getList<Trabajador>('trabajadores');
@@ -180,7 +204,8 @@ export async function webEliminarTrabajador(id: string): Promise<void> {
   adelantos = adelantos.filter((a) => a.trabajador_id !== id);
   saveList('adelantos', adelantos);
 
-  // Eliminar también de Supabase para evitar que vuelva a aparecer
+  // Eliminar también de Supabase y registrar tombstone para evitar que vuelva a aparecer
+  webRegistrarEliminadoPendiente('trabajadores', id);
   Promise.resolve(supabase.from('trabajadores').delete().eq('id', id)).catch(() => {});
 }
 
@@ -241,6 +266,7 @@ export async function webCerrarSemana(id: string): Promise<void> {
   const idx = semanas.findIndex((s) => s.id === id);
   if (idx !== -1 && semanas[idx].estado === 'abierta') {
     semanas[idx].estado = 'cerrada';
+    semanas[idx].synced = 0;
     saveList('semanas', semanas);
   }
 }
@@ -250,16 +276,38 @@ export async function webMarcarSemanaComoPagada(id: string): Promise<void> {
   const idx = semanas.findIndex((s) => s.id === id);
   if (idx !== -1 && semanas[idx].estado === 'cerrada') {
     semanas[idx].estado = 'pagada';
+    semanas[idx].pagada_en = new Date().toISOString();
+    semanas[idx].synced = 0;
     saveList('semanas', semanas);
   }
 }
 
-export async function webReabrirSemana(id: string): Promise<void> {
+export async function webReabrirSemana(id: string, motivo?: string): Promise<void> {
   const semanas = getList<Semana>('semanas');
   const idx = semanas.findIndex((s) => s.id === id);
   if (idx !== -1) {
-    semanas[idx].estado = 'abierta';
+    const sem = semanas[idx];
+    sem.estado = 'abierta';
+    sem.reabierta_en = new Date().toISOString();
+    sem.reabierta_motivo = motivo || 'Corrección manual';
+    sem.synced = 0;
     saveList('semanas', semanas);
+
+    // Invalidar el snapshot congelado en periodos_cerrados para esta semana
+    // para que al volver a cerrarla refleje los días/montos actualizados
+    const periodos = getList<PeriodoCerrado>('periodos_cerrados');
+    const restantes: PeriodoCerrado[] = [];
+    for (const p of periodos) {
+      if (p.tipo === 'semana' && p.fecha_inicio === sem.fecha_inicio) {
+        webRegistrarEliminadoPendiente('periodos_cerrados', p.id);
+        Promise.resolve(supabase.from('periodos_cerrados').delete().eq('id', p.id)).catch(() => {});
+      } else {
+        restantes.push(p);
+      }
+    }
+    if (restantes.length !== periodos.length) {
+      saveList('periodos_cerrados', restantes);
+    }
   }
 }
 
@@ -285,6 +333,7 @@ export async function webMarcarAsistencia(input: {
   if (idx !== -1) {
     dias[idx].presente = presenteInt;
     dias[idx].tarifa_diaria = tarifaVal;
+    dias[idx].synced = 0;
   } else {
     dias.push({
       id: uuid(),
@@ -363,6 +412,8 @@ export async function webEliminarAdelanto(id: string): Promise<void> {
   const list = getList<Adelanto>('adelantos');
   const filtrados = list.filter((a) => a.id !== id);
   saveList('adelantos', filtrados);
+  webRegistrarEliminadoPendiente('adelantos', id);
+  Promise.resolve(supabase.from('adelantos').delete().eq('id', id)).catch(() => {});
 }
 
 export async function webRevertirAdelanto(id: string): Promise<void> {
@@ -370,6 +421,7 @@ export async function webRevertirAdelanto(id: string): Promise<void> {
   const idx = list.findIndex((a) => a.id === id);
   if (idx !== -1) {
     list[idx].revertido = 1;
+    list[idx].synced = 0;
     saveList('adelantos', list);
   }
 }
@@ -395,8 +447,15 @@ export async function webGuardarPeriodoCerrado(input: {
   neto: number;
 }): Promise<void> {
   const periodos = getList<PeriodoCerrado>('periodos_cerrados');
-  periodos.push({
-    id: uuid(),
+  const idxExistente = periodos.findIndex(
+    (p) =>
+      p.tipo === input.tipo &&
+      p.fecha_inicio === input.fechaInicio &&
+      p.fecha_fin === input.fechaFin
+  );
+
+  const registro: PeriodoCerrado = {
+    id: idxExistente !== -1 ? periodos[idxExistente].id : uuid(),
     tipo: input.tipo,
     fecha_inicio: input.fechaInicio,
     fecha_fin: input.fechaFin,
@@ -407,7 +466,13 @@ export async function webGuardarPeriodoCerrado(input: {
     adelantos: input.adelantos,
     neto: input.neto,
     fecha_cierre: new Date().toISOString(),
-  });
+  };
+
+  if (idxExistente !== -1) {
+    periodos[idxExistente] = registro;
+  } else {
+    periodos.push(registro);
+  }
   saveList('periodos_cerrados', periodos);
 }
 
@@ -421,6 +486,7 @@ export async function webObtenerMetricasPeriodo(
   fechaFin: string
 ): Promise<MetricasPeriodo> {
   const dias = getList<DiaTrabajado>('dias_trabajados');
+  const adelantos = getList<Adelanto>('adelantos');
   const trabajadores = await webObtenerTrabajadores(false);
   const cosechas = getList<Cosecha>('cosechas');
 
@@ -428,26 +494,44 @@ export async function webObtenerMetricasPeriodo(
   const diasRango = dias.filter(
     (d) => d.fecha >= fechaInicio && d.fecha <= fechaFin && d.presente === 1
   );
+  const adelantosRango = adelantos.filter(
+    (a) => a.fecha >= fechaInicio && a.fecha <= fechaFin && a.revertido !== 1
+  );
 
-  const conteoMap = new Map<string, { dias: number; totalGanado: number }>();
+  const conteoMap = new Map<string, { dias: number; totalGanado: number; adelantos: number }>();
   for (const d of diasRango) {
     const t = mapaTrabajadores.get(d.trabajador_id);
-    const tarifa = d.tarifa_diaria ?? t?.tarifa_diaria_default ?? 250;
-    const actual = conteoMap.get(d.trabajador_id) || { dias: 0, totalGanado: 0 };
+    const tarifa =
+      typeof d.tarifa_diaria === 'number' && d.tarifa_diaria > 0
+        ? d.tarifa_diaria
+        : t?.tarifa_diaria_default ?? 250;
+    const actual = conteoMap.get(d.trabajador_id) || { dias: 0, totalGanado: 0, adelantos: 0 };
     actual.dias += 1;
     actual.totalGanado += tarifa;
     conteoMap.set(d.trabajador_id, actual);
   }
 
-  const porTrabajador = Array.from(conteoMap.entries()).map(([tId, info]) => ({
-    trabajador_id: tId,
-    nombre: mapaTrabajadores.get(tId)?.nombre || 'Trabajador',
-    dias_trabajados: info.dias,
-    total_ganado: info.totalGanado,
-  }));
+  for (const a of adelantosRango) {
+    const actual = conteoMap.get(a.trabajador_id) || { dias: 0, totalGanado: 0, adelantos: 0 };
+    actual.adelantos += a.monto || 0;
+    conteoMap.set(a.trabajador_id, actual);
+  }
+
+  const porTrabajador = Array.from(conteoMap.entries())
+    .map(([tId, info]) => ({
+      trabajador_id: tId,
+      nombre: mapaTrabajadores.get(tId)?.nombre || 'Trabajador',
+      dias_trabajados: info.dias,
+      total_ganado: info.totalGanado,
+      adelantos: info.adelantos,
+      neto: info.totalGanado - info.adelantos,
+    }))
+    .sort((a, b) => a.nombre.localeCompare(b.nombre));
 
   const nominaTotal = porTrabajador.reduce((acc, r) => acc + r.total_ganado, 0);
-  const trabajadoresPresentes = conteoMap.size;
+  const totalAdelantos = porTrabajador.reduce((acc, r) => acc + (r.adelantos || 0), 0);
+  const nominaNeta = nominaTotal - totalAdelantos;
+  const trabajadoresPresentes = new Set(diasRango.map((d) => d.trabajador_id)).size;
 
   const cosechasRango = cosechas.filter((c) => c.fecha >= fechaInicio && c.fecha <= fechaFin);
   const cajasCortadas = cosechasRango.reduce(
@@ -467,6 +551,8 @@ export async function webObtenerMetricasPeriodo(
 
   return {
     nominaTotal,
+    totalAdelantos,
+    nominaNeta,
     trabajadoresPresentes,
     cajasCortadas,
     cajasEmpacadas,
@@ -644,7 +730,8 @@ export async function webCrearLote(input: CrearLoteDTO): Promise<Lote> {
 
 export async function webObtenerLotes(soloActivos: boolean = true): Promise<Lote[]> {
   let lotes = getList<Lote>('lotes');
-  if (lotes.length === 0) {
+  const yaInicializado = storage.getItem('@agrogamez:lotes_seeded') === '1';
+  if (lotes.length === 0 && !yaInicializado) {
     lotes = [
       {
         id: 'lote_1',
@@ -666,6 +753,9 @@ export async function webObtenerLotes(soloActivos: boolean = true): Promise<Lote
       },
     ];
     saveList('lotes', lotes);
+    storage.setItem('@agrogamez:lotes_seeded', '1');
+  } else if (lotes.length > 0 && !yaInicializado) {
+    storage.setItem('@agrogamez:lotes_seeded', '1');
   }
   const filtrados = soloActivos ? lotes.filter((l) => l.estado === 'activo') : lotes;
   return filtrados.sort((a, b) => a.nombre.localeCompare(b.nombre));
@@ -705,6 +795,25 @@ export async function webCerrarLote(id: string): Promise<void> {
     lotes[idx].estado = 'cerrado';
     saveList('lotes', lotes);
   }
+}
+
+export async function webEliminarLote(id: string): Promise<void> {
+  storage.setItem('@agrogamez:lotes_seeded', '1');
+  const lotes = getList<Lote>('lotes');
+  saveList('lotes', lotes.filter((l) => l.id !== id));
+  webRegistrarEliminadoPendiente('lotes', id);
+
+  // Eliminar cosechas asociadas a este lote para no dejar huérfanos
+  const cosechas = getList<Cosecha>('cosechas');
+  const cosechasLote = cosechas.filter((c) => c.lote_id === id);
+  const cosechasRestantes = cosechas.filter((c) => c.lote_id !== id);
+  saveList('cosechas', cosechasRestantes);
+  for (const c of cosechasLote) {
+    webRegistrarEliminadoPendiente('cosechas', c.id);
+    Promise.resolve(supabase.from('cosechas').delete().eq('id', c.id)).catch(() => {});
+  }
+
+  Promise.resolve(supabase.from('lotes').delete().eq('id', id)).catch(() => {});
 }
 
 // ─── COSECHAS (WEB) ──────────────────────────────────────────
@@ -759,6 +868,8 @@ export async function webEliminarCosecha(id: string): Promise<void> {
   const cosechas = getList<Cosecha>('cosechas');
   const filtrados = cosechas.filter((c) => c.id !== id);
   saveList('cosechas', filtrados);
+  webRegistrarEliminadoPendiente('cosechas', id);
+  Promise.resolve(supabase.from('cosechas').delete().eq('id', id)).catch(() => {});
 }
 
 export async function webObtenerResumenCosechasRango(
@@ -850,4 +961,6 @@ export async function webEliminarGasto(id: string): Promise<void> {
   const gastos = getList<Gasto>('gastos');
   const filtrados = gastos.filter((g) => g.id !== id);
   saveList('gastos', filtrados);
+  webRegistrarEliminadoPendiente('gastos', id);
+  Promise.resolve(supabase.from('gastos').delete().eq('id', id)).catch(() => {});
 }

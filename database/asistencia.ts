@@ -144,16 +144,33 @@ export async function marcarSemanaComoPagada(id: string): Promise<void> {
  * Reabre una semana cerrada o pagada (vuelve a 'abierta').
  */
 export async function reabrirSemana(id: string, motivo?: string): Promise<void> {
-  if (Platform.OS === 'web') return webReabrirSemana(id);
+  if (Platform.OS === 'web') return webReabrirSemana(id, motivo);
   const db = await getDB();
+  const sem = await db.getFirstAsync<Semana>(`SELECT * FROM semanas WHERE id = ?;`, [id]);
   await db.runAsync(
     `UPDATE semanas SET estado = 'abierta', reabierta_en = datetime('now'), reabierta_motivo = ?, synced = 0 WHERE id = ?;`,
-    [motivo || 'Correción manual', id]
+    [motivo || 'Corrección manual', id]
   );
+  if (sem) {
+    const periodos = await db.getAllAsync<{ id: string }>(
+      `SELECT id FROM periodos_cerrados WHERE tipo = 'semana' AND fecha_inicio = ?;`,
+      [sem.fecha_inicio]
+    );
+    for (const p of periodos) {
+      await db.runAsync(
+        `INSERT OR IGNORE INTO eliminados_pendientes (id, tabla, registro_id) VALUES (?, 'periodos_cerrados', ?);`,
+        [`periodos_cerrados_${p.id}`, p.id]
+      );
+    }
+    await db.runAsync(
+      `DELETE FROM periodos_cerrados WHERE tipo = 'semana' AND fecha_inicio = ?;`,
+      [sem.fecha_inicio]
+    );
+  }
 }
 
 /**
- * Guarda un periodo cerrado en el historial.
+ * Guarda o actualiza un periodo cerrado en el historial sin duplicar.
  */
 export async function guardarPeriodoCerrado(input: {
   tipo: 'semana' | 'mes' | 'año';
@@ -168,6 +185,30 @@ export async function guardarPeriodoCerrado(input: {
 }): Promise<void> {
   if (Platform.OS === 'web') return webGuardarPeriodoCerrado(input);
   const db = await getDB();
+  const existente = await db.getFirstAsync<{ id: string }>(
+    `SELECT id FROM periodos_cerrados WHERE tipo = ? AND fecha_inicio = ? AND fecha_fin = ?;`,
+    [input.tipo, input.fechaInicio, input.fechaFin]
+  );
+
+  if (existente) {
+    await db.runAsync(
+      `UPDATE periodos_cerrados
+       SET cajas_cortadas = ?, cajas_empacadas = ?, descarte = ?,
+           nomina_bruta = ?, adelantos = ?, neto = ?, fecha_cierre = datetime('now')
+       WHERE id = ?;`,
+      [
+        input.cajasCortadas,
+        input.cajasEmpacadas,
+        input.descarte,
+        input.nominaBruta,
+        input.adelantos,
+        input.neto,
+        existente.id,
+      ]
+    );
+    return;
+  }
+
   const id = generarUUID();
   await db.runAsync(
     `INSERT INTO periodos_cerrados
@@ -344,10 +385,14 @@ export interface ResumenTrabajadorPeriodo {
   nombre: string;
   dias_trabajados: number;
   total_ganado: number;
+  adelantos?: number;
+  neto?: number;
 }
 
 export interface MetricasPeriodo {
   nominaTotal: number;
+  totalAdelantos?: number;
+  nominaNeta?: number;
   trabajadoresPresentes: number;
   cajasCortadas: number;
   cajasEmpacadas: number;
@@ -377,7 +422,7 @@ export async function obtenerMetricasPeriodo(
        d.trabajador_id,
        t.nombre,
        COUNT(CASE WHEN d.presente = 1 THEN 1 END) as dias_trabajados,
-       SUM(CASE WHEN d.presente = 1 THEN COALESCE(d.tarifa_diaria, t.tarifa_diaria_default, 250) ELSE 0 END) as total_ganado
+       SUM(CASE WHEN d.presente = 1 THEN (CASE WHEN d.tarifa_diaria IS NOT NULL AND d.tarifa_diaria > 0 THEN d.tarifa_diaria ELSE COALESCE(t.tarifa_diaria_default, 250) END) ELSE 0 END) as total_ganado
      FROM dias_trabajados d
      JOIN trabajadores t ON t.id = d.trabajador_id
      WHERE d.fecha >= ? AND d.fecha <= ?
@@ -387,7 +432,31 @@ export async function obtenerMetricasPeriodo(
     [fechaInicio, fechaFin]
   );
 
-  const nominaTotal = filasTrabajadores.reduce((acc, r) => acc + (r.total_ganado || 0), 0);
+  // Adelantos agrupados por trabajador en el rango
+  const filasAdelantos = await db.getAllAsync<{
+    trabajador_id: string;
+    total_adelantos: number;
+  }>(
+    `SELECT trabajador_id, SUM(monto) as total_adelantos
+     FROM adelantos
+     WHERE fecha >= ? AND fecha <= ? AND COALESCE(revertido, 0) = 0
+     GROUP BY trabajador_id;`,
+    [fechaInicio, fechaFin]
+  );
+  const mapaAdelantos = new Map(filasAdelantos.map((a) => [a.trabajador_id, a.total_adelantos || 0]));
+
+  const porTrabajador: ResumenTrabajadorPeriodo[] = filasTrabajadores.map((f) => {
+    const ad = mapaAdelantos.get(f.trabajador_id) || 0;
+    return {
+      ...f,
+      adelantos: ad,
+      neto: (f.total_ganado || 0) - ad,
+    };
+  });
+
+  const nominaTotal = porTrabajador.reduce((acc, r) => acc + (r.total_ganado || 0), 0);
+  const totalAdelantos = filasAdelantos.reduce((acc, a) => acc + (a.total_adelantos || 0), 0);
+  const nominaNeta = nominaTotal - totalAdelantos;
 
   // Trabajadores presentes únicos en el rango
   const resPres = await db.getFirstAsync<{ total: number | null }>(
@@ -421,12 +490,14 @@ export async function obtenerMetricasPeriodo(
 
   return {
     nominaTotal,
+    totalAdelantos,
+    nominaNeta,
     trabajadoresPresentes,
     cajasCortadas,
     cajasEmpacadas,
     cajasDescarte,
     porcentajeAprovechable,
-    porTrabajador: filasTrabajadores,
+    porTrabajador,
   };
 }
 

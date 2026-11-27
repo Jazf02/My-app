@@ -8,6 +8,10 @@ import { Platform } from 'react-native';
 import { supabase } from '@/lib/supabase';
 import { getDB } from '@/database/local';
 import { setEstadoSync, getEstadoSync } from './status';
+import {
+  webObtenerEliminadosPendientes,
+  webLimpiarEliminadoPendiente,
+} from '@/database/webStorage';
 import type { EstadoSync } from '@/types';
 
 // Clave oficial compartida con database/webStorage.ts
@@ -237,7 +241,48 @@ function setWebCollection(key: string, data: any[]): void {
   window.localStorage.setItem(`${WEB_KEY_PREFIX}${key}`, JSON.stringify(data));
 }
 
-async function syncTrabajadoresWeb(): Promise<void> {
+async function procesarEliminadosWeb(): Promise<Set<string>> {
+  const pendientes = webObtenerEliminadosPendientes();
+  const bloqueados = new Set<string>();
+  for (const item of pendientes) {
+    try {
+      const { error } = await supabase.from(item.tabla).delete().eq('id', item.registro_id);
+      if (!error) {
+        webLimpiarEliminadoPendiente(item.tabla, item.registro_id);
+      } else {
+        bloqueados.add(`${item.tabla}:${item.registro_id}`);
+      }
+    } catch {
+      bloqueados.add(`${item.tabla}:${item.registro_id}`);
+    }
+  }
+  return bloqueados;
+}
+
+async function procesarEliminadosMobile(): Promise<Set<string>> {
+  const db = await getDB();
+  const bloqueados = new Set<string>();
+  try {
+    const pendientes = await db.getAllAsync<{ id: string; tabla: string; registro_id: string }>(
+      'SELECT * FROM eliminados_pendientes;'
+    );
+    for (const item of pendientes) {
+      try {
+        const { error } = await supabase.from(item.tabla).delete().eq('id', item.registro_id);
+        if (!error) {
+          await db.runAsync('DELETE FROM eliminados_pendientes WHERE id = ?;', [item.id]);
+        } else {
+          bloqueados.add(`${item.tabla}:${item.registro_id}`);
+        }
+      } catch {
+        bloqueados.add(`${item.tabla}:${item.registro_id}`);
+      }
+    }
+  } catch {}
+  return bloqueados;
+}
+
+async function syncTrabajadoresWeb(bloqueados: Set<string>): Promise<void> {
   const items = getWebCollection('trabajadores');
 
   // 1. Subir a Supabase todos los trabajadores que tengamos localmente
@@ -264,6 +309,9 @@ async function syncTrabajadoresWeb(): Promise<void> {
   if (!fetchErr && remotos) {
     const mapa = new Map(items.map((i) => [i.id, i]));
     for (const r of remotos) {
+      if (bloqueados.has(`trabajadores:${r.id}`)) continue;
+      const local = mapa.get(r.id);
+      if (local && local.synced === 0) continue;
       mapa.set(r.id, {
         id: r.id,
         nombre: r.nombre,
@@ -279,7 +327,7 @@ async function syncTrabajadoresWeb(): Promise<void> {
   }
 }
 
-async function syncSemanasWeb(): Promise<void> {
+async function syncSemanasWeb(bloqueados: Set<string>): Promise<void> {
   const items = getWebCollection('semanas');
 
   for (const s of items) {
@@ -306,6 +354,9 @@ async function syncSemanasWeb(): Promise<void> {
   if (!fetchErr && remotos) {
     const mapa = new Map(items.map((i) => [i.id, i]));
     for (const r of remotos) {
+      if (bloqueados.has(`semanas:${r.id}`)) continue;
+      const local = mapa.get(r.id);
+      if (local && local.synced === 0) continue;
       mapa.set(r.id, {
         id: r.id,
         fecha_inicio: r.fecha_inicio,
@@ -323,19 +374,36 @@ async function syncSemanasWeb(): Promise<void> {
   }
 }
 
-async function syncDiasTrabajadosWeb(): Promise<void> {
+async function syncDiasTrabajadosWeb(bloqueados: Set<string>): Promise<void> {
   const items = getWebCollection('dias_trabajados');
 
   for (const d of items) {
-    const { error } = await supabase.from('dias_trabajados').upsert({
-      id: d.id,
-      semana_id: d.semana_id,
-      trabajador_id: d.trabajador_id,
-      fecha: d.fecha,
-      presente: d.presente,
-      tarifa_diaria: d.tarifa_diaria,
-      updated_at: new Date().toISOString(),
-    });
+    let { error } = await supabase.from('dias_trabajados').upsert(
+      {
+        id: d.id,
+        semana_id: d.semana_id,
+        trabajador_id: d.trabajador_id,
+        fecha: d.fecha,
+        presente: d.presente,
+        tarifa_diaria: d.tarifa_diaria,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'semana_id,trabajador_id,fecha' }
+    );
+
+    if (error) {
+      // Fallback si la tabla remota usa PK id sin unique compuesto
+      const res2 = await supabase.from('dias_trabajados').upsert({
+        id: d.id,
+        semana_id: d.semana_id,
+        trabajador_id: d.trabajador_id,
+        fecha: d.fecha,
+        presente: d.presente,
+        tarifa_diaria: d.tarifa_diaria,
+        updated_at: new Date().toISOString(),
+      });
+      error = res2.error;
+    }
 
     if (!error) {
       d.synced = 1;
@@ -349,7 +417,10 @@ async function syncDiasTrabajadosWeb(): Promise<void> {
   if (!fetchErr && remotos) {
     const mapa = new Map(items.map((i) => [`${i.semana_id}_${i.trabajador_id}_${i.fecha}`, i]));
     for (const r of remotos) {
+      if (bloqueados.has(`dias_trabajados:${r.id}`)) continue;
       const clave = `${r.semana_id}_${r.trabajador_id}_${r.fecha}`;
+      const local = mapa.get(clave);
+      if (local && local.synced === 0) continue;
       mapa.set(clave, {
         id: r.id,
         semana_id: r.semana_id,
@@ -366,19 +437,33 @@ async function syncDiasTrabajadosWeb(): Promise<void> {
   }
 }
 
-async function syncAdelantosWeb(): Promise<void> {
+async function syncAdelantosWeb(bloqueados: Set<string>): Promise<void> {
   const items = getWebCollection('adelantos');
 
   for (const a of items) {
-    const { error } = await supabase.from('adelantos').upsert({
+    let { error } = await supabase.from('adelantos').upsert({
       id: a.id,
       semana_id: a.semana_id,
       trabajador_id: a.trabajador_id,
       monto: a.monto,
       concepto: a.concepto,
       fecha: a.fecha,
+      revertido: a.revertido ?? 0,
       updated_at: new Date().toISOString(),
     });
+
+    if (error) {
+      const res2 = await supabase.from('adelantos').upsert({
+        id: a.id,
+        semana_id: a.semana_id,
+        trabajador_id: a.trabajador_id,
+        monto: a.monto,
+        concepto: a.concepto,
+        fecha: a.fecha,
+        updated_at: new Date().toISOString(),
+      });
+      error = res2.error;
+    }
 
     if (!error) {
       a.synced = 1;
@@ -392,6 +477,9 @@ async function syncAdelantosWeb(): Promise<void> {
   if (!fetchErr && remotos) {
     const mapa = new Map(items.map((i) => [i.id, i]));
     for (const r of remotos) {
+      if (bloqueados.has(`adelantos:${r.id}`)) continue;
+      const local = mapa.get(r.id);
+      if (local && local.synced === 0) continue;
       mapa.set(r.id, {
         id: r.id,
         semana_id: r.semana_id,
@@ -399,6 +487,7 @@ async function syncAdelantosWeb(): Promise<void> {
         monto: Number(r.monto),
         concepto: r.concepto,
         fecha: r.fecha,
+        revertido: r.revertido ?? local?.revertido ?? 0,
         synced: 1,
       });
     }
@@ -408,7 +497,7 @@ async function syncAdelantosWeb(): Promise<void> {
   }
 }
 
-async function syncLotesWeb(): Promise<void> {
+async function syncLotesWeb(bloqueados: Set<string>): Promise<void> {
   const items = getWebCollection('lotes');
 
   for (const l of items) {
@@ -434,6 +523,9 @@ async function syncLotesWeb(): Promise<void> {
   if (!fetchErr && remotos) {
     const mapa = new Map(items.map((i) => [i.id, i]));
     for (const r of remotos) {
+      if (bloqueados.has(`lotes:${r.id}`)) continue;
+      const local = mapa.get(r.id);
+      if (local && local.synced === 0) continue;
       mapa.set(r.id, {
         id: r.id,
         nombre: r.nombre,
@@ -450,7 +542,7 @@ async function syncLotesWeb(): Promise<void> {
   }
 }
 
-async function syncCosechasWeb(): Promise<void> {
+async function syncCosechasWeb(bloqueados: Set<string>): Promise<void> {
   const items = getWebCollection('cosechas');
 
   for (const c of items) {
@@ -476,6 +568,9 @@ async function syncCosechasWeb(): Promise<void> {
   if (!fetchErr && remotos) {
     const mapa = new Map(items.map((i) => [i.id, i]));
     for (const r of remotos) {
+      if (bloqueados.has(`cosechas:${r.id}`)) continue;
+      const local = mapa.get(r.id);
+      if (local && local.synced === 0) continue;
       mapa.set(r.id, {
         id: r.id,
         lote_id: r.lote_id,
@@ -492,7 +587,7 @@ async function syncCosechasWeb(): Promise<void> {
   }
 }
 
-async function syncGastosWeb(): Promise<void> {
+async function syncGastosWeb(bloqueados: Set<string>): Promise<void> {
   const items = getWebCollection('gastos');
 
   for (const g of items) {
@@ -518,6 +613,9 @@ async function syncGastosWeb(): Promise<void> {
   if (!fetchErr && remotos) {
     const mapa = new Map(items.map((i) => [i.id, i]));
     for (const r of remotos) {
+      if (bloqueados.has(`gastos:${r.id}`)) continue;
+      const local = mapa.get(r.id);
+      if (local && local.synced === 0) continue;
       mapa.set(r.id, {
         id: r.id,
         fecha: r.fecha,
@@ -534,7 +632,7 @@ async function syncGastosWeb(): Promise<void> {
   }
 }
 
-async function syncPeriodosCerradosWeb(): Promise<void> {
+async function syncPeriodosCerradosWeb(bloqueados: Set<string>): Promise<void> {
   const items = getWebCollection('periodos_cerrados');
 
   for (const p of items) {
@@ -564,6 +662,7 @@ async function syncPeriodosCerradosWeb(): Promise<void> {
   if (!fetchErr && remotos) {
     const mapa = new Map(items.map((i) => [i.id, i]));
     for (const r of remotos) {
+      if (bloqueados.has(`periodos_cerrados:${r.id}`)) continue;
       mapa.set(r.id, {
         id: r.id,
         tipo: r.tipo,
@@ -612,15 +711,17 @@ export async function ejecutarSincronizacion(): Promise<{ exito: boolean; mensaj
     }
 
     if (Platform.OS === 'web') {
-      await syncTrabajadoresWeb();
-      await syncSemanasWeb();
-      await syncDiasTrabajadosWeb();
-      await syncAdelantosWeb();
-      await syncLotesWeb();
-      await syncCosechasWeb();
-      await syncGastosWeb();
-      await syncPeriodosCerradosWeb();
+      const bloqueados = await procesarEliminadosWeb();
+      await syncTrabajadoresWeb(bloqueados);
+      await syncSemanasWeb(bloqueados);
+      await syncDiasTrabajadosWeb(bloqueados);
+      await syncAdelantosWeb(bloqueados);
+      await syncLotesWeb(bloqueados);
+      await syncCosechasWeb(bloqueados);
+      await syncGastosWeb(bloqueados);
+      await syncPeriodosCerradosWeb(bloqueados);
     } else {
+      await procesarEliminadosMobile();
       await syncTrabajadoresMobile();
       await syncSemanasMobile();
       await syncDiasTrabajadosMobile();

@@ -9,6 +9,7 @@ import {
   Alert,
   FlatList,
   Modal,
+  Platform,
   Pressable,
   SafeAreaView,
   ScrollView,
@@ -20,7 +21,7 @@ import {
 import { useFocusEffect, useRouter } from 'expo-router';
 import { BannerEstado } from '@/components/ui/BannerEstado';
 import { suscribirSyncCompletado, ejecutarSincronizacion } from '@/sync/syncEngine';
-import { obtenerLotes, crearLote } from '@/database/lotes';
+import { obtenerLotes, crearLote, eliminarLote } from '@/database/lotes';
 import {
   registrarCosecha,
   obtenerCosechasPorLote,
@@ -137,6 +138,7 @@ export default function CosechaScreen(): React.JSX.Element {
       setCultivoInput('');
       setVariedadInput('');
       await cargarDatos();
+      ejecutarSincronizacion().catch(() => {});
     } catch (err: unknown) {
       setErrorLote(err instanceof Error ? err.message : 'Error al crear lote.');
     } finally {
@@ -188,6 +190,7 @@ export default function CosechaScreen(): React.JSX.Element {
 
       setModalCosechaVisible(false);
       await cargarDatos();
+      ejecutarSincronizacion().catch(() => {});
     } catch (err: unknown) {
       setErrorCosecha(err instanceof Error ? err.message : 'Error al registrar corte.');
     } finally {
@@ -196,6 +199,23 @@ export default function CosechaScreen(): React.JSX.Element {
   };
 
   const handleEliminarCosecha = (c: CosechaConLote) => {
+    const ejecutarEliminacion = async () => {
+      await eliminarCosecha(c.id);
+      await cargarDatos();
+      ejecutarSincronizacion().catch(() => {});
+    };
+
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (
+        window.confirm(
+          `¿Deseas eliminar el registro de cosecha de ${c.cajas_cortadas || 0} cajas en ${c.nombreLote}?`
+        )
+      ) {
+        ejecutarEliminacion();
+      }
+      return;
+    }
+
     Alert.alert(
       'Eliminar registro',
       `¿Deseas eliminar el registro de cosecha de ${c.cajas_cortadas || 0} cajas en ${c.nombreLote}?`,
@@ -204,10 +224,39 @@ export default function CosechaScreen(): React.JSX.Element {
         {
           text: 'Eliminar',
           style: 'destructive',
-          onPress: async () => {
-            await eliminarCosecha(c.id);
-            await cargarDatos();
-          },
+          onPress: ejecutarEliminacion,
+        },
+      ]
+    );
+  };
+
+  const handleEliminarLote = (lote: Lote) => {
+    const ejecutarEliminacion = async () => {
+      await eliminarLote(lote.id);
+      await cargarDatos();
+      ejecutarSincronizacion().catch(() => {});
+    };
+
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (
+        window.confirm(
+          `¿Eliminar definitivamente el lote "${lote.nombre}"?\n\nTambién se eliminarán sus registros de cosecha asociados.`
+        )
+      ) {
+        ejecutarEliminacion();
+      }
+      return;
+    }
+
+    Alert.alert(
+      'Eliminar Lote',
+      `¿Deseas eliminar definitivamente el lote "${lote.nombre}"? También se eliminarán sus registros de cosecha asociados.`,
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Eliminar',
+          style: 'destructive',
+          onPress: ejecutarEliminacion,
         },
       ]
     );
@@ -371,6 +420,17 @@ export default function CosechaScreen(): React.JSX.Element {
                   {item.cultivo} {item.variedad ? `(${item.variedad})` : ''}
                 </Text>
               </View>
+              <Pressable
+                style={styles.btnEliminarLoteCard}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  handleEliminarLote(item);
+                }}
+                hitSlop={8}
+                accessibilityLabel={`Eliminar lote ${item.nombre}`}
+              >
+                <Text style={styles.btnEliminarEmoji}>🗑️</Text>
+              </Pressable>
               <Text style={styles.flechaDerecha}>→</Text>
             </Pressable>
           )}
@@ -748,6 +808,12 @@ const styles = StyleSheet.create({
   },
   btnEliminarEmoji: {
     fontSize: 16,
+  },
+  btnEliminarLoteCard: {
+    padding: 8,
+    borderRadius: 8,
+    backgroundColor: '#FEF2F2',
+    marginRight: 8,
   },
   listaLotes: {
     padding: 16,

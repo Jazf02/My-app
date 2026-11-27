@@ -10,6 +10,7 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
+  Platform,
   Pressable,
   SafeAreaView,
   StyleSheet,
@@ -26,7 +27,7 @@ import {
   compartirReporteNativo,
 } from '@/lib/exportar';
 import {
-  obtenerOCrearSemanaActual,
+  obtenerOCrearSemanaParaFecha,
   obtenerResumenTrabajadorSemana,
   cerrarSemana,
   marcarSemanaComoPagada,
@@ -37,9 +38,10 @@ import {
   type PeriodoCerrado,
 } from '@/database/asistencia';
 import { obtenerTrabajadores } from '@/database/trabajadores';
-import { obtenerLotes } from '@/database/lotes';
-import { obtenerCosechasPorLote } from '@/database/cosechas';
+import { obtenerResumenCosechasRango } from '@/database/cosechas';
 import {
+  hoyISO,
+  fechaToISO,
   formatearFechaCorta,
   formatearMoneda,
   lunesDeSemana,
@@ -53,7 +55,9 @@ interface FilaResumenTrabajador {
   resumen: ResultadoPagoSemanal;
 }
 
-export default function ReportesScreen(): React.JSX.Element {  const [semana, setSemana] = useState<Semana | null>(null);
+export default function ReportesScreen(): React.JSX.Element {
+  const [semanaFechaRef, setSemanaFechaRef] = useState<string>(hoyISO());
+  const [semana, setSemana] = useState<Semana | null>(null);
   const [desgloseTrabajadores, setDesgloseTrabajadores] = useState<FilaResumenTrabajador[]>([]);
   const [totalCajasCortadas, setTotalCajasCortadas] = useState(0);
   const [totalCajasEmpacadas, setTotalCajasEmpacadas] = useState(0);
@@ -68,37 +72,35 @@ export default function ReportesScreen(): React.JSX.Element {  const [semana, se
     nomina: number;
   } | null>(null);
 
+  const cambiarSemanaReportes = (diasOffset: number) => {
+    const d = new Date(semanaFechaRef + 'T00:00:00');
+    d.setDate(d.getDate() + diasOffset);
+    setSemanaFechaRef(fechaToISO(d));
+  };
+
   const cargarDatos = useCallback(async () => {
     try {
       setCargando(true);
-      const sem = await obtenerOCrearSemanaActual();
+      const sem = await obtenerOCrearSemanaParaFecha(semanaFechaRef);
       setSemana(sem);
 
-      const trabajadores = await obtenerTrabajadores(true);
+      const todosTrabajadores = await obtenerTrabajadores(false);
       const desglose: FilaResumenTrabajador[] = [];
 
-      for (const t of trabajadores) {
+      for (const t of todosTrabajadores) {
         const res = await obtenerResumenTrabajadorSemana(sem.id, t);
-        desglose.push({ trabajador: t, resumen: res });
+        // Mostrar activos y cualquier inactivo que haya tenido días o adelantos esa semana
+        if (t.activo === 1 || res.diasPresentes > 0 || res.totalAdelantos > 0) {
+          desglose.push({ trabajador: t, resumen: res });
+        }
       }
       setDesgloseTrabajadores(desglose);
 
-      // Cargar producción de cosechas
-      const lotes = await obtenerLotes(false);
-      let cortadas = 0;
-      let empacadas = 0;
-      let descarte = 0;
-      for (const l of lotes) {
-        const cortes = await obtenerCosechasPorLote(l.id);
-        cortes.forEach((c) => {
-          cortadas += c.cajas_cortadas || 0;
-          empacadas += c.cajas_empacadas || 0;
-          descarte += c.cajas_descarte || 0;
-        });
-      }
-      setTotalCajasCortadas(cortadas);
-      setTotalCajasEmpacadas(empacadas);
-      setTotalDescarte(descarte);
+      // Cargar producción de cosechas estrictamente de esta semana
+      const resCosecha = await obtenerResumenCosechasRango(sem.fecha_inicio, sem.fecha_fin);
+      setTotalCajasCortadas(resCosecha.totalCortadas);
+      setTotalCajasEmpacadas(resCosecha.totalEmpacadas);
+      setTotalDescarte(resCosecha.totalDescarte);
 
       // Cargar historial de periodos cerrados (MEJORA 4)
       const periodos = await obtenerPeriodosCerrados();
@@ -136,7 +138,7 @@ export default function ReportesScreen(): React.JSX.Element {  const [semana, se
     } finally {
       setCargando(false);
     }
-  }, []);
+  }, [semanaFechaRef]);
 
   useFocusEffect(
     useCallback(() => {
@@ -183,37 +185,56 @@ export default function ReportesScreen(): React.JSX.Element {  const [semana, se
     );
   }, [periodosCerrados, anoActualPrefijo]);
 
+  const confirmarAccion = (
+    titulo: string,
+    mensaje: string,
+    textoOk: string,
+    destructivo: boolean,
+    accion: () => Promise<void>
+  ) => {
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (window.confirm(`${titulo}\n\n${mensaje}`)) {
+        accion();
+      }
+      return;
+    }
+    Alert.alert(titulo, mensaje, [
+      { text: 'Cancelar', style: 'cancel' },
+      {
+        text: textoOk,
+        style: destructivo ? 'destructive' : 'default',
+        onPress: accion,
+      },
+    ]);
+  };
+
   const handleCerrarSemana = () => {
     if (!semana || semana.estado !== 'abierta') return;
-    Alert.alert(
+    confirmarAccion(
       'Cerrar semana de pago',
       '¿Deseas cerrar esta semana? Los datos quedarán congelados. Podrás reabrirla si necesitas corregir.',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Cerrar Semana',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              await guardarPeriodoCerrado({
-                tipo: 'semana',
-                fechaInicio: semana.fecha_inicio,
-                fechaFin: semana.fecha_fin,
-                cajasCortadas: totalCajasCortadas,
-                cajasEmpacadas: totalCajasEmpacadas,
-                descarte: totalDescarte,
-                nominaBruta: totalNominaGanada,
-                adelantos: totalNominaAdelantos,
-                neto: totalNominaAPagar,
-              });
-              await cerrarSemana(semana.id);
-              await cargarDatos();
-            } catch (err) {
-              Alert.alert('Error', err instanceof Error ? err.message : 'Error al cerrar semana.');
-            }
-          },
-        },
-      ]
+      'Cerrar Semana',
+      true,
+      async () => {
+        try {
+          await guardarPeriodoCerrado({
+            tipo: 'semana',
+            fechaInicio: semana.fecha_inicio,
+            fechaFin: semana.fecha_fin,
+            cajasCortadas: totalCajasCortadas,
+            cajasEmpacadas: totalCajasEmpacadas,
+            descarte: totalDescarte,
+            nominaBruta: totalNominaGanada,
+            adelantos: totalNominaAdelantos,
+            neto: totalNominaAPagar,
+          });
+          await cerrarSemana(semana.id);
+          await cargarDatos();
+          ejecutarSincronizacion().catch(() => {});
+        } catch (err) {
+          Alert.alert('Error', err instanceof Error ? err.message : 'Error al cerrar semana.');
+        }
+      }
     );
   };
 
@@ -225,40 +246,37 @@ export default function ReportesScreen(): React.JSX.Element {  const [semana, se
     const ultDia = new Date(y, d.getMonth() + 1, 0).getDate();
     const nombreMes = d.toLocaleDateString('es-HN', { month: 'long', year: 'numeric' });
 
-    Alert.alert(
+    confirmarAccion(
       'Cerrar Mes',
       `¿Deseas cerrar el mes de ${nombreMes}? Se agruparán las ${semanasCerradasDelMes.length} semanas cerradas.`,
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Cerrar Mes',
-          onPress: async () => {
-            try {
-              const cajasCortadas = semanasCerradasDelMes.reduce((a, b) => a + b.cajas_cortadas, 0);
-              const cajasEmpacadas = semanasCerradasDelMes.reduce((a, b) => a + b.cajas_empacadas, 0);
-              const descarte = semanasCerradasDelMes.reduce((a, b) => a + b.descarte, 0);
-              const nominaBruta = semanasCerradasDelMes.reduce((a, b) => a + b.nomina_bruta, 0);
-              const adelantos = semanasCerradasDelMes.reduce((a, b) => a + b.adelantos, 0);
-              const neto = semanasCerradasDelMes.reduce((a, b) => a + b.neto, 0);
+      'Cerrar Mes',
+      false,
+      async () => {
+        try {
+          const cajasCortadas = semanasCerradasDelMes.reduce((a, b) => a + b.cajas_cortadas, 0);
+          const cajasEmpacadas = semanasCerradasDelMes.reduce((a, b) => a + b.cajas_empacadas, 0);
+          const descarte = semanasCerradasDelMes.reduce((a, b) => a + b.descarte, 0);
+          const nominaBruta = semanasCerradasDelMes.reduce((a, b) => a + b.nomina_bruta, 0);
+          const adelantos = semanasCerradasDelMes.reduce((a, b) => a + b.adelantos, 0);
+          const neto = semanasCerradasDelMes.reduce((a, b) => a + b.neto, 0);
 
-              await guardarPeriodoCerrado({
-                tipo: 'mes',
-                fechaInicio: `${y}-${m}-01`,
-                fechaFin: `${y}-${m}-${String(ultDia).padStart(2, '0')}`,
-                cajasCortadas,
-                cajasEmpacadas,
-                descarte,
-                nominaBruta,
-                adelantos,
-                neto,
-              });
-              await cargarDatos();
-            } catch (err) {
-              Alert.alert('Error', err instanceof Error ? err.message : 'Error al cerrar mes.');
-            }
-          },
-        },
-      ]
+          await guardarPeriodoCerrado({
+            tipo: 'mes',
+            fechaInicio: `${y}-${m}-01`,
+            fechaFin: `${y}-${m}-${String(ultDia).padStart(2, '0')}`,
+            cajasCortadas,
+            cajasEmpacadas,
+            descarte,
+            nominaBruta,
+            adelantos,
+            neto,
+          });
+          await cargarDatos();
+          ejecutarSincronizacion().catch(() => {});
+        } catch (err) {
+          Alert.alert('Error', err instanceof Error ? err.message : 'Error al cerrar mes.');
+        }
+      }
     );
   };
 
@@ -266,84 +284,75 @@ export default function ReportesScreen(): React.JSX.Element {  const [semana, se
     if (mesesCerradosDelAno.length === 0) return;
     const y = semana!.fecha_inicio.substring(0, 4);
 
-    Alert.alert(
+    confirmarAccion(
       'Cerrar Año',
       `¿Deseas cerrar el año ${y}? Se agruparán los ${mesesCerradosDelAno.length} meses cerrados.`,
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Cerrar Año',
-          onPress: async () => {
-            try {
-              const cajasCortadas = mesesCerradosDelAno.reduce((a, b) => a + b.cajas_cortadas, 0);
-              const cajasEmpacadas = mesesCerradosDelAno.reduce((a, b) => a + b.cajas_empacadas, 0);
-              const descarte = mesesCerradosDelAno.reduce((a, b) => a + b.descarte, 0);
-              const nominaBruta = mesesCerradosDelAno.reduce((a, b) => a + b.nomina_bruta, 0);
-              const adelantos = mesesCerradosDelAno.reduce((a, b) => a + b.adelantos, 0);
-              const neto = mesesCerradosDelAno.reduce((a, b) => a + b.neto, 0);
+      'Cerrar Año',
+      false,
+      async () => {
+        try {
+          const cajasCortadas = mesesCerradosDelAno.reduce((a, b) => a + b.cajas_cortadas, 0);
+          const cajasEmpacadas = mesesCerradosDelAno.reduce((a, b) => a + b.cajas_empacadas, 0);
+          const descarte = mesesCerradosDelAno.reduce((a, b) => a + b.descarte, 0);
+          const nominaBruta = mesesCerradosDelAno.reduce((a, b) => a + b.nomina_bruta, 0);
+          const adelantos = mesesCerradosDelAno.reduce((a, b) => a + b.adelantos, 0);
+          const neto = mesesCerradosDelAno.reduce((a, b) => a + b.neto, 0);
 
-              await guardarPeriodoCerrado({
-                tipo: 'año',
-                fechaInicio: `${y}-01-01`,
-                fechaFin: `${y}-12-31`,
-                cajasCortadas,
-                cajasEmpacadas,
-                descarte,
-                nominaBruta,
-                adelantos,
-                neto,
-              });
-              await cargarDatos();
-            } catch (err) {
-              Alert.alert('Error', err instanceof Error ? err.message : 'Error al cerrar año.');
-            }
-          },
-        },
-      ]
+          await guardarPeriodoCerrado({
+            tipo: 'año',
+            fechaInicio: `${y}-01-01`,
+            fechaFin: `${y}-12-31`,
+            cajasCortadas,
+            cajasEmpacadas,
+            descarte,
+            nominaBruta,
+            adelantos,
+            neto,
+          });
+          await cargarDatos();
+          ejecutarSincronizacion().catch(() => {});
+        } catch (err) {
+          Alert.alert('Error', err instanceof Error ? err.message : 'Error al cerrar año.');
+        }
+      }
     );
   };
 
   const handleMarcarPagada = () => {
     if (!semana || semana.estado !== 'cerrada') return;
-    Alert.alert(
+    confirmarAccion(
       'Marcar como Pagada',
       '¿Confirmas que esta semana ya fue pagada a los trabajadores?',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Marcar Pagada',
-          onPress: async () => {
-            try {
-              await marcarSemanaComoPagada(semana.id);
-              await cargarDatos();
-            } catch (err) {
-              Alert.alert('Error', err instanceof Error ? err.message : 'Error.');
-            }
-          },
-        },
-      ]
+      'Marcar Pagada',
+      false,
+      async () => {
+        try {
+          await marcarSemanaComoPagada(semana.id);
+          await cargarDatos();
+          ejecutarSincronizacion().catch(() => {});
+        } catch (err) {
+          Alert.alert('Error', err instanceof Error ? err.message : 'Error.');
+        }
+      }
     );
   };
 
   const handleReabrir = () => {
     if (!semana || semana.estado === 'abierta') return;
-    Alert.alert(
+    confirmarAccion(
       'Reabrir Semana',
-      'Esta acción permite editar los registros nuevamente. ¿Deseas reabrir la semana?',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Reabrir',
-          onPress: async () => {
-            try {
-              await reabrirSemana(semana.id);
-              await cargarDatos();
-            } catch (err) {
-              Alert.alert('Error', err instanceof Error ? err.message : 'Error.');
-            }
-          },
-        },
-      ]
+      'Esta acción permite editar los registros nuevamente y actualizar los montos de cierre. ¿Deseas reabrir la semana?',
+      'Reabrir',
+      false,
+      async () => {
+        try {
+          await reabrirSemana(semana.id);
+          await cargarDatos();
+          ejecutarSincronizacion().catch(() => {});
+        } catch (err) {
+          Alert.alert('Error', err instanceof Error ? err.message : 'Error.');
+        }
+      }
     );
   };
 
@@ -436,6 +445,19 @@ export default function ReportesScreen(): React.JSX.Element {  const [semana, se
           onPress={() => setModalExportarVisible(true)}
         >
           <Text style={styles.btnExportarTexto}>📤 Exportar</Text>
+        </Pressable>
+      </View>
+
+      {/* Navegador de Semana */}
+      <View style={styles.barraSemanaNav}>
+        <Pressable style={styles.btnSemanaNav} onPress={() => cambiarSemanaReportes(-7)}>
+          <Text style={styles.btnSemanaNavTexto}>◄ Anterior</Text>
+        </Pressable>
+        <Pressable style={styles.btnSemanaActual} onPress={() => setSemanaFechaRef(hoyISO())}>
+          <Text style={styles.btnSemanaActualTexto}>Semana Actual</Text>
+        </Pressable>
+        <Pressable style={styles.btnSemanaNav} onPress={() => cambiarSemanaReportes(7)}>
+          <Text style={styles.btnSemanaNavTexto}>Siguiente ►</Text>
         </Pressable>
       </View>
 
@@ -619,36 +641,7 @@ export default function ReportesScreen(): React.JSX.Element {  const [semana, se
                   <Text style={styles.seccionTitulo}>Historial de Periodos Cerrados</Text>
                   {periodosCerrados.map((p) => {
                     const info = formatearHistorialItem(p);
-                    const handleCompartirPlanilla = async () => {
-    if (!semana || desgloseTrabajadores.length === 0) {
-      Alert.alert('Reportes', 'No hay registros de trabajadores en esta semana para compartir.');
-      return;
-    }
-    const items = desgloseTrabajadores.map((d) => ({
-      trabajador: d.trabajador,
-      calculo: d.resumen,
-    }));
-    const texto = generarTextoWhatsAppSemana(semana, items);
-    await compartirReporteNativo({
-      titulo: `Planilla AgroGámez — ${semana.fecha_inicio}`,
-      texto,
-    });
-  };
-
-  const handleWhatsAppRapido = async () => {
-    if (!semana || desgloseTrabajadores.length === 0) {
-      Alert.alert('Reportes', 'No hay registros de trabajadores en esta semana para compartir.');
-      return;
-    }
-    const items = desgloseTrabajadores.map((d) => ({
-      trabajador: d.trabajador,
-      calculo: d.resumen,
-    }));
-    const texto = generarTextoWhatsAppSemana(semana, items);
-    await compartirPorWhatsApp(texto);
-  };
-
-  return (
+                    return (
                       <View key={p.id} style={styles.tarjetaHistorial}>
                         <View style={{ flex: 1 }}>
                           <Text style={styles.historialTitulo}>{info.titulo}</Text>
@@ -739,6 +732,38 @@ const styles = StyleSheet.create({
     color: '#166534',
     fontSize: 13,
     fontWeight: '700',
+  },
+  barraSemanaNav: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    backgroundColor: '#FFFFFF',
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: '#E8EBE8',
+  },
+  btnSemanaNav: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#F3F4F6',
+  },
+  btnSemanaNavTexto: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#374151',
+  },
+  btnSemanaActual: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#E8F5E9',
+  },
+  btnSemanaActualTexto: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#166534',
   },
   contenido: {
     padding: 16,

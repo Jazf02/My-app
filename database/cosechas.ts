@@ -100,6 +100,10 @@ export async function obtenerResumenCosechaLote(loteId: string): Promise<Resumen
 export async function eliminarCosecha(id: string): Promise<void> {
   if (Platform.OS === 'web') return webEliminarCosecha(id);
   const db = await getDB();
+  await db.runAsync(
+    `INSERT OR IGNORE INTO eliminados_pendientes (id, tabla, registro_id) VALUES (?, 'cosechas', ?);`,
+    [`cosechas_${id}`, id]
+  );
   await db.runAsync(`DELETE FROM cosechas WHERE id = ?;`, [id]);
 }
 

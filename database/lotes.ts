@@ -8,6 +8,7 @@ import {
   webObtenerLotePorId,
   webActualizarLote,
   webCerrarLote,
+  webEliminarLote,
 } from './webStorage';
 
 function generarUUID(): string {
@@ -111,4 +112,29 @@ export async function cerrarLote(id: string): Promise<void> {
     `UPDATE lotes SET estado = 'cerrado', synced = 0 WHERE id = ?;`,
     [id]
   );
+}
+
+/**
+ * Elimina permanentemente un lote y sus cosechas asociadas.
+ * Registra tombstones para sincronización offline-first con Supabase.
+ */
+export async function eliminarLote(id: string): Promise<void> {
+  if (Platform.OS === 'web') return webEliminarLote(id);
+  const db = await getDB();
+  const cosechas = await db.getAllAsync<{ id: string }>(
+    `SELECT id FROM cosechas WHERE lote_id = ?;`,
+    [id]
+  );
+  for (const c of cosechas) {
+    await db.runAsync(
+      `INSERT OR IGNORE INTO eliminados_pendientes (id, tabla, registro_id) VALUES (?, 'cosechas', ?);`,
+      [`cosechas_${c.id}`, c.id]
+    );
+  }
+  await db.runAsync(`DELETE FROM cosechas WHERE lote_id = ?;`, [id]);
+  await db.runAsync(
+    `INSERT OR IGNORE INTO eliminados_pendientes (id, tabla, registro_id) VALUES (?, 'lotes', ?);`,
+    [`lotes_${id}`, id]
+  );
+  await db.runAsync(`DELETE FROM lotes WHERE id = ?;`, [id]);
 }

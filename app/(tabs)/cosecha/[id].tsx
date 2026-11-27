@@ -8,6 +8,7 @@ import {
   ActivityIndicator,
   Alert,
   Modal,
+  Platform,
   Pressable,
   SafeAreaView,
   ScrollView,
@@ -18,7 +19,8 @@ import {
 } from 'react-native';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { BannerEstado } from '@/components/ui/BannerEstado';
-import { obtenerLotePorId, cerrarLote } from '@/database/lotes';
+import { ejecutarSincronizacion } from '@/sync/syncEngine';
+import { obtenerLotePorId, cerrarLote, eliminarLote } from '@/database/lotes';
 import {
   obtenerCosechasPorLote,
   obtenerResumenCosechaLote,
@@ -104,6 +106,7 @@ export default function LoteDetalleScreen(): React.JSX.Element {
       setCortadasInput('');
       setDescarteInput('0');
       await cargarDatos();
+      ejecutarSincronizacion().catch(() => { });
     } catch (err: unknown) {
       setErrorCosecha(err instanceof Error ? err.message : 'Error al registrar corte.');
     } finally {
@@ -112,6 +115,19 @@ export default function LoteDetalleScreen(): React.JSX.Element {
   };
 
   const handleEliminarCorte = (corteId: string) => {
+    const ejecutar = async () => {
+      await eliminarCosecha(corteId);
+      await cargarDatos();
+      ejecutarSincronizacion().catch(() => { });
+    };
+
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (window.confirm('¿Deseas eliminar este registro de cosecha?')) {
+        ejecutar();
+      }
+      return;
+    }
+
     Alert.alert(
       'Eliminar corte',
       '¿Deseas eliminar este registro de cosecha?',
@@ -120,10 +136,7 @@ export default function LoteDetalleScreen(): React.JSX.Element {
         {
           text: 'Eliminar',
           style: 'destructive',
-          onPress: async () => {
-            await eliminarCosecha(corteId);
-            await cargarDatos();
-          },
+          onPress: ejecutar,
         },
       ]
     );
@@ -131,6 +144,19 @@ export default function LoteDetalleScreen(): React.JSX.Element {
 
   const handleCerrarLote = () => {
     if (!lote) return;
+    const ejecutar = async () => {
+      await cerrarLote(lote.id);
+      await cargarDatos();
+      ejecutarSincronizacion().catch(() => { });
+    };
+
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (window.confirm(`¿Deseas dar por finalizado el ciclo de cosecha de "${lote.nombre}"?`)) {
+        ejecutar();
+      }
+      return;
+    }
+
     Alert.alert(
       'Cerrar lote',
       `¿Deseas dar por finalizado el ciclo de cosecha de "${lote.nombre}"?`,
@@ -139,10 +165,40 @@ export default function LoteDetalleScreen(): React.JSX.Element {
         {
           text: 'Cerrar Lote',
           style: 'destructive',
-          onPress: async () => {
-            await cerrarLote(lote.id);
-            await cargarDatos();
-          },
+          onPress: ejecutar,
+        },
+      ]
+    );
+  };
+
+  const handleEliminarLote = () => {
+    if (!lote) return;
+    const ejecutar = async () => {
+      await eliminarLote(lote.id);
+      ejecutarSincronizacion().catch(() => { });
+      router.replace('/(tabs)/cosecha' as any);
+    };
+
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (
+        window.confirm(
+          `¿Eliminar definitivamente el lote "${lote.nombre}"?\n\nSe eliminará el lote y todos sus registros de cosecha.`
+        )
+      ) {
+        ejecutar();
+      }
+      return;
+    }
+
+    Alert.alert(
+      'Eliminar Lote',
+      `¿Deseas eliminar definitivamente el lote "${lote.nombre}"? Se eliminarán también sus registros de cosecha.`,
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Eliminar',
+          style: 'destructive',
+          onPress: ejecutar,
         },
       ]
     );
@@ -239,6 +295,13 @@ export default function LoteDetalleScreen(): React.JSX.Element {
               <Text style={styles.btnCerrarLoteTexto}>Cerrar Ciclo</Text>
             </Pressable>
           )}
+
+          <Pressable
+            style={[styles.btnCerrarLote, { backgroundColor: '#DC2626' }]}
+            onPress={handleEliminarLote}
+          >
+            <Text style={[styles.btnCerrarLoteTexto, { color: '#FFFFFF' }]}>🗑️ Eliminar</Text>
+          </Pressable>
         </View>
 
         {/* Historial de Cortes */}

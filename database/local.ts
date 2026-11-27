@@ -150,6 +150,21 @@ async function migrarEsquema(db: SQLite.SQLiteDatabase): Promise<void> {
 
   // 6. Adelantos — revertido
   await asegurarColumna('adelantos', 'revertido', 'INTEGER DEFAULT 0');
+
+  // 7. Tabla de eliminaciones pendientes (tombstones para sincronización offline-first)
+  try {
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS eliminados_pendientes (
+        id          TEXT PRIMARY KEY,
+        tabla       TEXT NOT NULL,
+        registro_id TEXT NOT NULL,
+        creado_en   TEXT DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_elim_tabla ON eliminados_pendientes(tabla);
+    `);
+  } catch (err) {
+    console.warn('[Migracion] Aviso al crear eliminados_pendientes:', err);
+  }
 }
 
 /**
