@@ -339,6 +339,23 @@ export default function ReportesScreen(): React.JSX.Element {
 
   const handleReabrir = () => {
     if (!semana || semana.estado === 'abierta') return;
+
+    // ⛔ Semana pagada: bloqueo permanente, no se puede reabrir
+    if (semana.estado === 'pagada') {
+      if (Platform.OS === 'web' && typeof window !== 'undefined') {
+        window.alert(
+          '✅ Semana Pagada\n\nEsta semana ya fue marcada como pagada a los trabajadores.\nLos pagos son definitivos y no se puede reabrir.'
+        );
+      } else {
+        Alert.alert(
+          'Semana Pagada',
+          'Esta semana ya fue marcada como pagada a los trabajadores. Los pagos son definitivos y no se puede reabrir.'
+        );
+      }
+      return;
+    }
+
+    // Solo cerrada puede reabrirse
     confirmarAccion(
       'Reabrir Semana',
       'Esta acción permite editar los registros nuevamente y actualizar los montos de cierre. ¿Deseas reabrir la semana?',
@@ -593,9 +610,11 @@ export default function ReportesScreen(): React.JSX.Element {
                   </View>
                 )}
                 {semana?.estado === 'pagada' && (
-                  <Pressable style={[styles.btnAccionCierre, styles.btnReabrirBg]} onPress={handleReabrir}>
-                    <Text style={styles.btnReabrirTexto}>🔓 Reabrir Semana</Text>
-                  </Pressable>
+                  <View style={[styles.btnAccionCierre, { backgroundColor: '#F0FDF4', borderWidth: 1, borderColor: '#BBF7D0' }]}>
+                    <Text style={{ color: '#166534', fontSize: 13, fontWeight: '700', textAlign: 'center' }}>
+                      ✅ Semana pagada — Pago definitivo registrado
+                    </Text>
+                  </View>
                 )}
 
                 {/* Botón Cerrar Mes (solo si hay al menos 1 semana cerrada del mes) */}

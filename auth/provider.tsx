@@ -130,21 +130,74 @@ export function AuthProvider({ children }: AuthProviderProps): React.JSX.Element
   }, []);
 
   /**
-   * Elimina la cuenta y limpia los datos del usuario.
+   * Elimina la cuenta y limpia TODOS los datos del usuario:
+   * - Tablas Supabase (trabajadores, semanas, dias_trabajados, adelantos, etc.)
+   * - localStorage completo (web)
+   * - sessionStorage (web)
+   * - Cache del Service Worker (web)
+   * - IndexedDB de Supabase (web)
    */
   const deleteAccount = useCallback(async (): Promise<void> => {
     try {
-      // Limpiar datos locales y cerrar sesión
-      if (typeof window !== 'undefined' && window.localStorage) {
-        localStorage.clear();
+      // 1. Eliminar datos de todas las tablas Supabase del usuario actual
+      const tablasAEliminar = [
+        'adelantos',
+        'dias_trabajados',
+        'gastos',
+        'cosechas',
+        'lotes',
+        'periodos_cerrados',
+        'semanas',
+        'trabajadores',
+      ];
+      for (const tabla of tablasAEliminar) {
+        try {
+          // RLS asegura que solo se borran los datos del usuario autenticado
+          await supabase.from(tabla).delete().neq('id', '00000000-0000-0000-0000-000000000000');
+        } catch {
+          // Continuar aunque falle una tabla
+        }
       }
-      await supabase.auth.signOut();
     } catch (err) {
-      console.warn('[Auth] Error al eliminar cuenta:', err);
-    } finally {
-      setUserEmail(null);
-      setIsLoggedIn(false);
+      console.warn('[Auth] Error al borrar datos de Supabase:', err);
     }
+
+    try {
+      // 2. Cerrar sesión de Supabase Auth
+      await supabase.auth.signOut();
+    } catch {
+      // Ignorar error de signOut
+    }
+
+    // 3. Limpiar almacenamiento local web
+    if (typeof window !== 'undefined') {
+      try {
+        // localStorage — incluye todas las keys @agrogamez:*
+        localStorage.clear();
+      } catch {}
+      try {
+        sessionStorage.clear();
+      } catch {}
+      // 4. Limpiar IndexedDB de Supabase auth
+      try {
+        const dbs = await indexedDB.databases?.();
+        if (dbs) {
+          for (const db of dbs) {
+            if (db.name) indexedDB.deleteDatabase(db.name);
+          }
+        }
+      } catch {}
+      // 5. Limpiar Service Worker caches
+      try {
+        if ('caches' in window) {
+          const keys = await caches.keys();
+          await Promise.all(keys.map((k) => caches.delete(k)));
+        }
+      } catch {}
+    }
+
+    setUserEmail(null);
+    setIsLoggedIn(false);
   }, []);
 
   const value = useMemo<AuthContextValue>(
